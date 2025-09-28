@@ -1,0 +1,87 @@
+import asyncio
+import json
+from json import JSONDecodeError
+
+from agents import Agent, AsyncOpenAI, OpenAIChatCompletionsModel, ModelSettings, Runner, trace
+from openai import OpenAI, RateLimitError
+
+from MemPro.agent.graph_extract_agent.structure.output.graph_structure import GraphStructure
+
+class GraphAgent:
+    _instance = None
+    agent: Agent
+    prompt: str
+    api_key:str
+    base_url:str
+    model_name:str
+    prompt:str
+
+    def __new__(cls, *args, **kwargs):
+        """确保只创建一个实例"""
+        if not cls._instance:
+            cls._instance = super(GraphAgent, cls).__new__(cls)
+        return cls._instance
+
+    def read_config(self):
+        with open("/env/Projects/tqd/GEM/config/config.json","r") as f:
+          config_json = json.load(f)
+        self.api_key=config_json.get("llm").get("api_key")
+        self.base_url=config_json.get("llm").get("base_url")
+        self.model_name=config_json.get("llm").get("model_name")
+
+
+    def __init__(self) -> None:
+        self.read_config()
+        self.read_prompt()
+        self.client = AsyncOpenAI(
+            api_key=self.api_key,
+            base_url=self.base_url,
+        )
+    def read_prompt(self):
+        with open("/env/Projects/tqd/GEM/agent/graph_extract_agent/prompt/graph_extract_prompt.txt") as f:
+            self.prompt= f.read().strip()
+
+    async def run(self,query:str):
+        """带重试机制的AI响应获取，包含温度调整和JSON解析重试"""
+        MAX_RETRIES=3
+        raw = None
+        for attempt in range(1, MAX_RETRIES + 1):
+            try:
+                # 每次重试都把温度稍微调高一点，避免重复输出错误格式
+                temperature = 0.6 + (attempt - 1) * 0.1
+
+                resp = await self.client.chat.completions.create(
+                    model=self.model_name,
+                    messages=[
+                        {"role": "system", "content": self.prompt},
+                        {"role": "user", "content": query},
+                    ],
+                    temperature=temperature,  # 使用调整后的温度
+                    extra_body={"enable_thinking": False},
+                    max_tokens=1024
+                )
+
+                raw = resp.choices[0].message.content.strip()
+                # print(f'原始响应 (尝试 {attempt}): {raw}')
+
+                # 尝试多种方式解析JSON
+                result_dict = json.loads(raw)
+
+                return result_dict
+
+            except (JSONDecodeError, KeyError, ValueError, RateLimitError, Exception) as e:
+                print(f"[AI响应] JSON解析失败（第{attempt}/{MAX_RETRIES}次）: {e}")
+
+                if attempt == MAX_RETRIES:
+                    # 最后一次仍失败：抛出带详细信息的异常
+                    error_msg = f"解析AI返回值失败，已重试{MAX_RETRIES}次。"
+                    if raw:
+                        error_msg += f"原始内容：{raw}"
+                    raise RuntimeError(error_msg) from e
+                else:
+                    # 短暂延迟后再试（指数退避）
+                    delay = 2 * attempt
+                    print(f"等待{delay}秒后重试...")
+                    await asyncio.sleep(delay)
+
+        return None
